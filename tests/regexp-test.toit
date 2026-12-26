@@ -16,6 +16,12 @@ main:
   greedy
   look-around
   match
+  equal-sign-after-quantifier
+  empty-matches
+  no-match
+  line-separators
+  case-insensitive-utf-8
+  look-ahead-captures
   vim:           RegExp.vim it
   vim --ed-mode: RegExp.ed it
 
@@ -423,3 +429,63 @@ vim --ed-mode/bool=false [create] -> none:
     expect-equals "1" m111[0]
     expect-equals "123" m112[0]
     expect-equals "123" m113[0]
+
+// Returns the matched strings and their positions.
+all-matches_ re/RegExp subject/string -> List:
+  result := []
+  re.all-matches subject 0: | match/regexp.Match |
+    result.add [match.index, match.matched]
+  return result
+
+equal-sign-after-quantifier -> none:
+  expect-equals "key==value" ((RegExp "\\w+==\\w+").string-matching "key==value")
+  expect-equals "key=value" ((RegExp "\\w+=\\w+").string-matching "a key=value")
+  expect-not ((RegExp "^\\w+=\\w+").has-matching "key value")
+  expect-equals "a=" ((RegExp "a*=").string-matching "a=")
+  expect-equals "aa=" ((RegExp "a{2}=").string-matching "aa=")
+  expect-equals "=" ((RegExp "a?=").string-matching "=")
+
+empty-matches -> none:
+  // Matches must not start in the middle of a character.
+  expect-structural-equals [[0, ""], [2, ""], [5, ""], [6, "a"], [7, ""]]
+      all-matches_ (RegExp "a*") "é€-a"
+  expect-structural-equals [[0, ""], [2, ""]]
+      all-matches_ (RegExp "\\s*") "é"
+  expect-structural-equals [[0, ""]]
+      all-matches_ (RegExp "a*") ""
+
+no-match -> none:
+  expect-null ((RegExp "a").string-matching "b")
+  expect-null ((RegExp "a").first-matching "b")
+
+line-separators -> none:
+  expect-structural-equals [[0, "a"], [4, "b"], [8, "c"]]
+      all-matches_ (RegExp "^.\$") "a\u2028b\u2029c"
+  expect-structural-equals [[0, "é"], [3, "é"]]
+      all-matches_ (RegExp "^é\$") "é\né"
+  // A character that shares its first byte with the line separator.
+  expect-not ((RegExp "a\$").has-matching "a€")
+  expect-not ((RegExp "^a").has-matching "€a")
+
+case-insensitive-utf-8 -> none:
+  re := RegExp --case-sensitive=false "\\u00e9"
+  expect-equals "É" (re.string-matching "É")
+  re = RegExp --case-sensitive=false "x\\u20ac\\u00e9"
+  expect-equals "X€É" (re.string-matching "X€É")
+  re = RegExp --case-sensitive=false "^(é)\\1\$"
+  expect (re.has-matching "éÉ")
+  expect-not (re.has-matching "éè")
+  re = RegExp "^(é+)\\1\$"
+  expect (re.has-matching "éééé")
+  expect-not (re.has-matching "ééé")
+
+look-ahead-captures -> none:
+  // A look-ahead whose captures are discarded when it is backtracked.
+  re := RegExp --case-sensitive=false "(?:(?=(a))ab|ac)"
+  match := re.first-matching "ac"
+  expect-equals "ac" match.matched
+  expect-null match[1]
+  re = RegExp "(?!(a)b)a"
+  match = re.first-matching "abac"
+  expect-equals 2 match.index
+  expect-null match[1]

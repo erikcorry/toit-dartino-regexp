@@ -180,14 +180,15 @@ class MiniExpCompiler_:
   // The rune for the constant pool object at the given index.
   constant-pool-entry index/int -> int:
     if index < pattern.size: return pattern[index]
-    first-byte := extra-constants_[index - pattern.size]
+    index -= pattern.size
+    first-byte := extra-constants_[index]
     if first-byte < 0x80: return first-byte
     byte-count := UTF-FIRST-CHAR-TABLE_[first-byte >> 4]
     result := first-byte & 0x1f
     if byte-count == 4: result &= 7
     (byte-count - 1).repeat:
       result <<= 6
-      result |= extra-constants_[index + it] & 0x3f
+      result |= extra-constants_[index + 1 + it] & 0x3f
     return result
 
   constant-pool-byte index/int -> int:
@@ -626,18 +627,15 @@ class AtEnd_ extends Assertion:
 
 abstract class MultiLineAssertion_ extends Assertion:
   backtrack-if-not-newline compiler/MiniExpCompiler_ -> none:
-    compiler.backtrack-if-in-range
-        '\r' + 1
-        CHAR-CODE-LINE-SEPARATOR_ - 1
-    compiler.backtrack-if-in-range
-        0
-        '\n' - 1
-    compiler.backtrack-if-in-range 
-        '\n' + 1
-        '\r' - 1
-    compiler.backtrack-if-in-range
-        CHAR-CODE-PARAGRAPH-SEPARATOR_ + 1
-        CHAR-CODE-LAST_
+    newline := MiniExpLabel_
+    compiler.goto-if-matches '\n' newline
+    compiler.goto-if-matches '\r' newline
+    compiler.goto-if-unicode-in-range
+        CHAR-CODE-LINE-SEPARATOR_
+        CHAR-CODE-PARAGRAPH-SEPARATOR_
+        newline
+    compiler.backtrack
+    compiler.bind newline
 
 class AtBeginningOfLine_ extends MultiLineAssertion_:
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
@@ -645,9 +643,9 @@ class AtBeginningOfLine_ extends MultiLineAssertion_:
     // We need to look one back to see if there was a newline there.  If we
     // backtrack, then that also restores the current position, but if we don't
     // backtrack, we have to fix it again.
-    compiler.add-to-register CURRENT-POSITION_ -1
+    compiler.advance-by-rune-width CURRENT-POSITION_ -1
     backtrack-if-not-newline compiler
-    compiler.add-to-register CURRENT-POSITION_ 1
+    compiler.advance-by-rune-width CURRENT-POSITION_ 1
     compiler.goto on-success
 
 class AtEndOfLine_ extends MultiLineAssertion_:
@@ -692,7 +690,7 @@ class LookAhead_ extends Assertion:
     saved-stack-pointer-register_ = compiler.allocate-working-register
     saved-position_ = compiler.allocate-working-register
 
-  constructor.private_ .positive_ .body_ .saved-stack-pointer-register_ .saved-position_:
+  constructor.private_ .positive_ .body_ .subtree-registers_ .saved-stack-pointer-register_ .saved-position_:
 
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     // Lookahead.  Even if the subexpression succeeds, the current position is
@@ -745,7 +743,7 @@ class LookAhead_ extends Assertion:
   case-expand compiler/MiniExpCompiler_ -> LookAhead_:
     b := body_.case-expand compiler
     if b == body_: return this
-    return LookAhead_.private_ positive_ b saved-stack-pointer-register_ saved-position_
+    return LookAhead_.private_ positive_ b subtree-registers_ saved-stack-pointer-register_ saved-position_
 
 class Quantifier_ extends MiniExpAst_:
   min_ /int? ::= ?
@@ -1452,7 +1450,7 @@ class MiniExp_ implements RegExp:
     return (match_ a 0 0) != null
 
   string-matching a/string -> string?:
-    m/Match := match_ a 0 0
+    m/Match? := match_ a 0 0
     if m == null: return null
     return m[0]
 
@@ -1468,10 +1466,11 @@ class MiniExp_ implements RegExp:
       c := match_ subject position 0
       if c == null: return at-least-once
       current := c as MiniExpMatch_
-      if current.index == current.end-index:
-        position = current.end-index + 1
-      else:
-        position = current.end-index
+      position = current.end-index
+      if current.index == position:
+        // Step over the next character, so that we don't find the same empty
+        // match again.
+        position += position < subject.size ? (utf-8-bytes subject[position]) : 1
       block.call current
       at-least-once = true
     return at-least-once
@@ -2190,9 +2189,7 @@ class MiniExpParser_:
     else:
       minimum-repeats_ = 0
       maximum-repeats_ = 1
-    // In vim mode \= is a synonym for \?.
-    if (has_ position_ + 1)
-          and ((at_ position_ + 1) == '?' or (at_ position_ + 1) == '='):
+    if (has_ position_ + 1) and (at_ position_ + 1) == '?':
       position_++
       last-was-greedy_ = false
     else:
@@ -2373,17 +2370,20 @@ class MiniExpInterpreter_:
     start/int := registers_[register-index]
     end/int := registers_[register-index + 1]
     if end == NO-POSITION_: return true
-    length/int := end - start
-    current-position/int := registers_[CURRENT-POSITION_]
-    if current-position + end - start > subject.size: return false
-    for i := 0; i < length; i++:
-      x := subject.at --raw start + i
-      y := subject.at --raw current-position + i
+    position/int := registers_[CURRENT-POSITION_]
+    // Compares characters, not bytes, since the upper and the lower case variant
+    // of a character can have UTF-8 encodings of different lengths.
+    while start < end:
+      if position >= subject.size: return false
+      x := subject[start]
+      y := subject[position]
+      start += utf-8-bytes x
+      position += utf-8-bytes y
       if not case-sensitive:
         x = case.reg-exp-canonicalize x
         y = case.reg-exp-canonicalize y
       if x != y: return false
-    registers_[CURRENT-POSITION_] += length
+    registers_[CURRENT-POSITION_] = position
     return true
 
 class FormatException:
