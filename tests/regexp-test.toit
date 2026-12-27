@@ -17,6 +17,7 @@ main:
   look-around
   match
   equal-sign-after-quantifier
+  non-greedy
   empty-matches
   no-match
   line-separators
@@ -430,6 +431,13 @@ vim --ed-mode/bool=false [create] -> none:
     expect-equals "123" m112[0]
     expect-equals "123" m113[0]
 
+  // An unescaped question mark is a literal, also after a quantifier.
+  expect-equals "aa?" ((create.call "a*?").string-matching "aa?")
+  expect-equals "aa?" ((create.call "a\\+?").string-matching "aa?")
+  expect-equals "a?" ((create.call "a\\??").string-matching "a?")
+  expect-equals "aa?" ((create.call "a\\{2\\}?").string-matching "aa?")
+  expect-null ((create.call "a*?").string-matching "aa")
+
 // Returns the matched strings and their positions.
 all-matches_ re/RegExp subject/string -> List:
   result := []
@@ -444,6 +452,12 @@ equal-sign-after-quantifier -> none:
   expect-equals "a=" ((RegExp "a*=").string-matching "a=")
   expect-equals "aa=" ((RegExp "a{2}=").string-matching "aa=")
   expect-equals "=" ((RegExp "a?=").string-matching "=")
+
+non-greedy -> none:
+  expect-equals "" ((RegExp "a*?").string-matching "aa?")
+  expect-equals "a" ((RegExp "a+?").string-matching "aa?")
+  expect-equals "" ((RegExp "a??").string-matching "aa?")
+  expect-equals "aa" ((RegExp "a{2,3}?").string-matching "aaa?")
 
 empty-matches -> none:
   // Matches must not start in the middle of a character.

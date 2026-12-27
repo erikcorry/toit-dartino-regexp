@@ -2189,7 +2189,9 @@ class MiniExpParser_:
     else:
       minimum-repeats_ = 0
       maximum-repeats_ = 1
-    if (has_ position_ + 1) and (at_ position_ + 1) == '?':
+    // Only JS has the non-greedy modifier.  In vim and ed mode an unescaped '?'
+    // is a literal, also after a quantifier.
+    if mode == JS-MODE_ and (has_ position_ + 1) and (at_ position_ + 1) == '?':
       position_++
       last-was-greedy_ = false
     else:
