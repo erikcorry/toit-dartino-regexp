@@ -25,6 +25,8 @@ main:
   look-ahead-captures
   vim:           RegExp.vim it
   vim --ed-mode: RegExp.ed it
+  sed
+  sed-errors
 
 foo-bar -> none:
   re := RegExp "foo.*bar"
@@ -503,3 +505,104 @@ look-ahead-captures -> none:
   match = re.first-matching "abac"
   expect-equals 2 match.index
   expect-null match[1]
+
+sed -> none:
+  // Pattern, subject, flags, and the expected match.
+  // The expected matches were produced with GNU sed 4.9.
+  [
+    ["key=[a-z]*", "a key=value", "", "key=value"],
+    ["a*?", "aa?", "", "aa?"],
+    ["a\\+b\\?", "caab", "", "aab"],
+    ["a|b", "a|b", "", "a|b"],
+    ["()", "()", "", "()"],
+    ["*a", "*a", "", "*a"],
+    ["\\+a", "+a", "", "+a"],
+    ["\\(*a\\)", "*a", "", "*a"],
+    ["b\\|*a", "*a", "", "*a"],
+    ["^*a", "*a", "", "*a"],
+    ["a\\}", "a}", "", "a}"],
+    ["a^b", "a^b", "", "a^b"],
+    ["a\$b", "a\$b", "", "a\$b"],
+    ["^^a", "^a", "", "^a"],
+    ["a\$\$", "a\$", "", "a\$"],
+    ["x\\(^a\\)", "xa", "", null],
+    ["a\$\\|b", "cab", "", "b"],
+    ["a\\{2\\}", "aaa", "", "aa"],
+    ["a\\{,2\\}", "aaa", "", "aa"],
+    ["a\\{2,\\}", "aaa", "", "aaa"],
+    ["a\\+\\?", "aaa", "", "aaa"],
+    ["a\\|ab", "ab", "", "ab"],
+    ["\\(a\\|ab\\)\\(c\\|bcd\\)", "abcd", "", "abcd"],
+    ["\\(ab\\?\\)\\(bcd\\)\\?", "abcd", "", "abcd"],
+    ["\\|a", "a", "", "a"],
+    ["[]a]*", "]a]", "", "]a]"],
+    ["[^]a]", "]ab", "", "b"],
+    ["[a\\]", "x\\", "", "\\"],
+    ["[\\n]", "n\nx", "", "\n"],
+    ["[\\.]*", "\\.x", "", "\\."],
+    ["[\\w]", "aw", "", "w"],
+    ["[a-]*", "a-b", "", "a-"],
+    ["[[:digit:][:upper:]_]*", "aB_1c", "", ""],
+    ["[[.-.]]", "a-", "", "-"],
+    ["[[=a=]]", "ba", "", "a"],
+    ["\\x41\\o102\\d067", "ABC", "", "ABC"],
+    ["a\\tb", "a\tb", "", "a\tb"],
+    ["\\d", "d", "", "d"],
+    ["\\y", "y", "", "y"],
+    ["\\(a\\)\\10", "aa0", "", "aa0"],
+    ["\\(\\(a\\)\\2\\)", "aa", "", "aa"],
+    ["\\(a\\)\\?\\1b", "b", "", null],
+    ["\\(a*\\)*\\1b", "b", "", "b"],
+    ["\\(é\\)\\1", "éÉ", "I", "éÉ"],
+    ["a.b", "a\nb", "", "a\nb"],
+    ["a.b", "a\nb", "M", null],
+    ["a[^x]b", "a\nb", "M", null],
+    ["a\\Wb", "a\nb", "M", "a\nb"],
+    ["^b", "a\nb", "", null],
+    ["^b", "a\nb", "M", "b"],
+    ["a\$", "a\nb", "M", "a"],
+    ["a\$", "a\r\nb", "M", null],
+    ["\\`b", "a\nb", "M", null],
+    ["b\\'", "b\nab", "M", "b"],
+    ["\\<b\\w*\\>", "ab bc", "", "bc"],
+    ["[[:upper:]]", "a", "I", "a"],
+  ].do: | test/List |
+    re := RegExp.sed test[0] --multiline=(test[2] == "M") --case-sensitive=(test[2] != "I")
+    expect-equals test[3] (re.string-matching test[1])
+
+  match := (RegExp.sed "\\(a*\\)-\\(b\\|bc\\)").first-matching "xaa-bcd"
+  expect-equals 1 match.index
+  expect-equals "aa-bc" match.matched
+  expect-equals "aa" match[1]
+  expect-equals "bc" match[2]
+
+  // The prefix match also finds the longest match, but doesn't search.
+  re := RegExp.sed "a\\|ab"
+  expect-equals "ab" (re.match-as-prefix "xab" 1).matched
+  expect-null (re.match-as-prefix "xab" 0)
+  expect-structural-equals [[2, "ab"], [5, "a"]]
+      all-matches_ re "éab-a"
+
+sed-errors -> none:
+  // GNU sed also rejects these.
+  [
+    "\\{2\\}a",
+    "a\\{2",
+    "a\\{2}",
+    "a\\{x\\}",
+    "a\\{3,2\\}",
+    "[z-a]",
+    "[[:digit:]-z]",
+    "[[:foo:]]",
+    "[a",
+    "\\1",
+    "\\(a\\1\\)",
+    "\\(a",
+    "a\\)",
+    "a\\",
+  ].do: | pattern/string |
+    expect-throws-format-exception_: RegExp.sed pattern
+
+expect-throws-format-exception_ [block] -> none:
+  exception := catch: block.call
+  expect exception is regexp.FormatException

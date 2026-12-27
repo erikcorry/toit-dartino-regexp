@@ -341,10 +341,10 @@ class MiniExpCompiler_:
         register-number dest-register
         register-number source-register
 
-  backtrack-on-back-reference-fail register/int case-sensitive/bool -> none:
+  backtrack-on-back-reference-fail register/int case-sensitive/bool --unset-fails/bool -> none:
     emit_ BC-BACKTRACK-ON-BACK-REFERENCE_
         register-number register
-        case-sensitive ? 1 : 0
+        (case-sensitive ? 1 : 0) | (unset-fails ? 2 : 0)
 
   backtrack-if-greater register1/int register2/int -> none:
     emit_ BC-BACKTRACK-GT_
@@ -626,18 +626,27 @@ class AtEnd_ extends Assertion:
     compiler.goto on-success
 
 abstract class MultiLineAssertion_ extends Assertion:
+  // Whether '\n' is the only line terminator.
+  only-newline_/bool
+
+  constructor --only-newline/bool:
+    only-newline_ = only-newline
+
   backtrack-if-not-newline compiler/MiniExpCompiler_ -> none:
     newline := MiniExpLabel_
     compiler.goto-if-matches '\n' newline
-    compiler.goto-if-matches '\r' newline
-    compiler.goto-if-unicode-in-range
-        CHAR-CODE-LINE-SEPARATOR_
-        CHAR-CODE-PARAGRAPH-SEPARATOR_
-        newline
+    if not only-newline_:
+      compiler.goto-if-matches '\r' newline
+      compiler.goto-if-unicode-in-range
+          CHAR-CODE-LINE-SEPARATOR_
+          CHAR-CODE-PARAGRAPH-SEPARATOR_
+          newline
     compiler.backtrack
     compiler.bind newline
 
 class AtBeginningOfLine_ extends MultiLineAssertion_:
+  constructor --only-newline/bool: super --only-newline=only-newline
+
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     compiler.goto-if-greater-equal ZERO-REGISTER_ CURRENT-POSITION_ on-success
     // We need to look one back to see if there was a newline there.  If we
@@ -649,6 +658,8 @@ class AtBeginningOfLine_ extends MultiLineAssertion_:
     compiler.goto on-success
 
 class AtEndOfLine_ extends MultiLineAssertion_:
+  constructor --only-newline/bool: super --only-newline=only-newline
+
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     compiler.goto-if-greater-equal CURRENT-POSITION_ STRING-LENGTH_ on-success
     backtrack-if-not-newline compiler
@@ -752,6 +763,10 @@ class Quantifier_ extends MiniExpAst_:
   body_/MiniExpAst_ ::= ?
   counter-register_/int? := null
   start-of-match-register_/int? := null  // Implements 21.2.2.5.1 note 4.
+  // In JS an optional iteration can't match the empty string.  In sed the first
+  // one can, which sets the captures in the body.
+  allow-empty_/bool
+  quantifier-start-register_/int? := null
   min-register_/int? := null
   max-register_/int? := null
   subtree-registers-that-need-saving_/List?/*<int>*/ := null
@@ -766,7 +781,9 @@ class Quantifier_ extends MiniExpAst_:
       --max /int?
       --greedy /bool
       --body /MiniExpAst_
+      --allow-empty /bool=false
       --compiler /MiniExpCompiler_:
+    allow-empty_ = allow-empty
     min_ = min
     max_ = max
     greedy_ = greedy
@@ -783,6 +800,8 @@ class Quantifier_ extends MiniExpAst_:
       --body /MiniExpAst_
       --counter-register /int?
       --start-of-match-register /int?
+      --allow-empty /bool
+      --quantifier-start-register /int?
       --min-register /int?
       --max-register /int?
       --subtree-registers-that-need-saving /List?
@@ -795,6 +814,8 @@ class Quantifier_ extends MiniExpAst_:
     body_ = body
     counter-register_ = counter-register
     start-of-match-register_ = start-of-match-register
+    allow-empty_ = allow-empty
+    quantifier-start-register_ = quantifier-start-register
     min-register_ = min-register
     max-register_ = max-register
     subtree-registers-that-need-saving_ = subtree-registers-that-need-saving
@@ -912,6 +933,8 @@ class Quantifier_ extends MiniExpAst_:
     if body-can-match-empty_:
       check-empty-match-label = MiniExpLabel_
       on-body-success = check-empty-match-label
+      if allow-empty_:
+        compiler.copy-register quantifier-start-register_ CURRENT-POSITION_
     if counter-check_:
       compiler.copy-register counter-register_ ZERO-REGISTER_
 
@@ -952,8 +975,16 @@ class Quantifier_ extends MiniExpAst_:
       compiler.bind check-empty-match-label
       if min-check_ min_:
         compiler.goto-if-greater-equal min-register_ counter-register_ body-matched
-      compiler.backtrack-if-equal start-of-match-register_ CURRENT-POSITION_
-      compiler.goto body-matched
+      if allow-empty_:
+        empty-iteration := MiniExpLabel_
+        compiler.goto-if-greater-equal start-of-match-register_ CURRENT-POSITION_ empty-iteration
+        compiler.goto body-matched
+        compiler.bind empty-iteration
+        compiler.backtrack-if-not-equal start-of-match-register_ quantifier-start-register_
+        compiler.goto on-success
+      else:
+        compiler.backtrack-if-equal start-of-match-register_ CURRENT-POSITION_
+        compiler.goto body-matched
 
   analyze compiler/MiniExpCompiler_ -> MiniExpAnalysis_:
     body-analysis/MiniExpAnalysis_ := body_.analyze compiler
@@ -961,13 +992,14 @@ class Quantifier_ extends MiniExpAst_:
     body-length_ = body-analysis.fixed-length
     if body-analysis.can-match-empty:
       start-of-match-register_ = compiler.allocate-working-register
+      if allow-empty_: quantifier-start-register_ = compiler.allocate-working-register
     // Some limitations to prevent min * body_length being too high.
     else if max_ == null and greedy_ and body-length_ != null and (min_ == null or min_ < 3) and (body-length_ < 3 or min_ == null or min_ == 0):
       // This also put us in a mode where code is generated differently for
       // this AST.
       optimized-greedy-register_ = compiler.allocate-working-register
       save-position-register_ = compiler.allocate-working-register
-    my-regs/List/*<int>*/ := [counter-register_, optimized-greedy-register_, save-position-register_].filter: it != null
+    my-regs/List/*<int>*/ := [counter-register_, quantifier-start-register_, optimized-greedy-register_, save-position-register_].filter: it != null
     return MiniExpAnalysis_.quantifier body-analysis min_ max_ my-regs
 
   static max-check_ max -> bool: return max != 1 and max != null
@@ -992,6 +1024,8 @@ class Quantifier_ extends MiniExpAst_:
         --body=b
         --counter-register=counter-register_
         --start-of-match-register=start-of-match-register_
+        --allow-empty=allow-empty_
+        --quantifier-start-register=quantifier-start-register_
         --min-register=min-register_
         --max-register=max-register_
         --subtree-registers-that-need-saving=subtree-registers-that-need-saving_
@@ -1246,10 +1280,14 @@ class CharClass_ extends MiniExpAst_:
 // Otherwise the number will be interpreted as an octal character code escape.
 class BackReference_ extends MiniExpAst_:
   back-reference-index_/string
+  // Whether a reference to a capture that didn't participate in the match
+  // fails.  In JS it matches the empty string.
+  unset-fails_/bool
   register_/int? := null
   ast-that-replaces-us_/MiniExpAst_? := null
 
-  constructor .back-reference-index_:
+  constructor .back-reference-index_ --unset-fails/bool:
+    unset-fails_ = unset-fails
 
   index -> string: return back-reference-index_
 
@@ -1263,7 +1301,7 @@ class BackReference_ extends MiniExpAst_:
     if register_ == null:
       compiler.generate ast-that-replaces-us_ on-success
     else:
-      compiler.backtrack-on-back-reference-fail register_ compiler.case-sensitive
+      compiler.backtrack-on-back-reference-fail register_ compiler.case-sensitive --unset-fails=unset-fails_
       compiler.goto on-success
 
   analyze compiler/MiniExpCompiler_ -> MiniExpAnalysis_:
@@ -1395,6 +1433,7 @@ class MiniExpMatch_ implements Match:
 JS-MODE_ ::= 0
 VIM-MODE_ ::= 1
 ED-MODE_ ::= 2
+SED-MODE_ ::= 3
 
 interface RegExp:
   pattern -> string
@@ -1420,6 +1459,20 @@ interface RegExp:
   constructor.vim pattern/string --multiline/bool=true --case-sensitive/bool=true:
     return MiniExp_ pattern multiline case-sensitive --mode=VIM-MODE_
 
+  /**
+  Constructs a regexp with the syntax of GNU sed (without the -E flag).
+
+  Like in sed, the longest of the leftmost matches is found.  This can require
+    trying all the ways to match, which can be slow for nested quantifiers.
+  The $multiline flag corresponds to sed's 'M' flag, and is off by default.
+    With the flag, '^' and '$' also match at newlines, and '.' and negated
+    bracket expressions don't match newlines.
+  Differs from sed in that word characters, and classes like `[[:alpha:]]`,
+    only cover ASCII.
+  */
+  constructor.sed pattern/string --multiline/bool=false --case-sensitive/bool=true:
+    return MiniExp_ pattern multiline case-sensitive --mode=SED-MODE_
+
 class MiniExp_ implements RegExp:
   byte-codes_/List?/*<int>*/ := null
   initial-register-values_/List?/*<int>*/ := null
@@ -1429,12 +1482,14 @@ class MiniExp_ implements RegExp:
   pattern /string ::= ?
   multiline /bool ::= ?
   case-sensitive /bool ::= ?
+  longest_ /bool ::= ?
   trace_ /bool := false
 
   trace -> none:
     trace_ = true
 
   constructor .pattern .multiline .case-sensitive --mode/int:
+    longest_ = mode == SED-MODE_
     compiler := MiniExpCompiler_ pattern case-sensitive
     parser := MiniExpParser_ compiler pattern multiline --mode=mode
     ast/MiniExpAst_ := parser.parse
@@ -1480,7 +1535,15 @@ class MiniExp_ implements RegExp:
 
   match_ a/string start-position/int start-program-counter/int -> Match?:
     registers/List/*<int>*/ := initial-register-values_.copy
-    interpreter := MiniExpInterpreter_ byte-codes_ constant-pool_ registers trace_
+    interpreter := MiniExpInterpreter_ byte-codes_ constant-pool_ registers trace_ --longest=longest_
+    if longest_ and start-program-counter != sticky-entry-point_:
+      // The interpreter finds the longest match for a given start, so we have to
+      // step through the start positions here.
+      while start-position <= a.size:
+        result := match_ a start-position sticky-entry-point_
+        if result: return result
+        start-position += start-position < a.size ? (utf-8-bytes a[start-position]) : 1
+      return null
     if not interpreter.interpret a start-position start-program-counter:
       return null
     return MiniExpMatch_ this a registers first-capture-register_
@@ -1606,7 +1669,9 @@ NOT-WHITESPACE ::= 20
 NON-CAPTURING ::= 21
 LOOK-AHEAD ::= 22
 NEGATIVE-LOOK-AHEAD ::= 23
-OTHER ::= 24
+START-OF-INPUT ::= 24
+END-OF-INPUT ::= 25
+OTHER ::= 26
 
 class MiniExpParser_:
   compiler_ /MiniExpCompiler_ ::= ?
@@ -1618,6 +1683,9 @@ class MiniExpParser_:
   control-characters_ /Map ::= ?
 
   capture-count_ /int := 0
+  // Used to check back-references in sed mode.
+  started-captures_ /int := 0
+  completed-captures_ /Set ::= {}
 
   // State of the parser and lexer.
   position_/int := 0  // Location in source.
@@ -1670,9 +1738,11 @@ class MiniExpParser_:
 
   try-parse-assertion -> MiniExpAst_?:
     if accept-token HAT:
-      return multiline_ ? AtBeginningOfLine_ : AtStart_
+      return multiline_ ? (AtBeginningOfLine_ --only-newline=(mode == SED-MODE_)) : AtStart_
     if accept-token DOLLAR:
-      return multiline_ ? AtEndOfLine_ : AtEnd_
+      return multiline_ ? (AtEndOfLine_ --only-newline=(mode == SED-MODE_)) : AtEnd_
+    if accept-token START-OF-INPUT: return AtStart_
+    if accept-token END-OF-INPUT: return AtEnd_
     if accept-token WORD-BOUNDARY: return WordBoundary_ true true true
     if accept-token LEFT-WORD-BOUNDARY: return WordBoundary_ true true false
     if accept-token RIGHT-WORD-BOUNDARY: return WordBoundary_ true false true
@@ -1697,10 +1767,11 @@ class MiniExpParser_:
     ast/MiniExpAst_? := try-parse-assertion
     if ast == null:
       ast = parse-atom
-      if peek-token QUANT:
-        quant/MiniExpAst_ := Quantifier_ --min=minimum-repeats_ --max=maximum-repeats_ --greedy=last-was-greedy_ --body=ast --compiler=compiler_
+      while peek-token QUANT:
+        ast = Quantifier_ --min=minimum-repeats_ --max=maximum-repeats_ --greedy=last-was-greedy_ --body=ast --allow-empty=(mode == SED-MODE_) --compiler=compiler_
         expect-token QUANT
-        return quant
+        // Only sed allows a quantifier directly after another one.
+        if mode != SED-MODE_: break
     return ast
 
   parse-atom -> MiniExpAst_?:
@@ -1710,20 +1781,24 @@ class MiniExpParser_:
       return result
     if accept-token DOT:
       ast := CharClass_ false  // Negative char class.
-      if not multiline_:
+      if mode == SED-MODE_:
+        if multiline_: ast.add '\n' '\n'
+      else if not multiline_:
         ast.add '\n' '\n'
         ast.add '\r' '\r'
         ast.add CHAR-CODE-LINE-SEPARATOR_ CHAR-CODE-PARAGRAPH-SEPARATOR_
       return ast
 
     if peek-token BACK-REFERENCE:
-      back-ref := BackReference_ last-back-reference-index_
+      back-ref := BackReference_ last-back-reference-index_ --unset-fails=(mode == SED-MODE_)
       expect-token BACK-REFERENCE
       return back-ref
 
     if accept-token L-PAREN:
+      capture-index := ++started-captures_
       ast/MiniExpAst_ := parse-disjunction
       ast = Capture_ capture-count_++ ast
+      completed-captures_.add capture-index
       expect-token R-PAREN
       return ast
     if accept-token NON-CAPTURING:
@@ -1759,7 +1834,7 @@ class MiniExpParser_:
       char-class.add-spaces
       return char-class
     if peek-token L-SQUARE:
-      return parse-character-class
+      return mode == SED-MODE_ ? parse-bracket-expression_ : parse-character-class
     if peek-token NONE: error "Unexpected end of regexp"
     error "Unexpected token $last-token_"
     return null
@@ -1814,6 +1889,96 @@ class MiniExpParser_:
         char-class.add code code2
     expect-token OTHER;  // The terminating right square bracket.
     return char-class
+
+  static POSIX-CLASSES_ ::= {
+    "alpha": ['A', 'Z', 'a', 'z'],
+    "digit": ['0', '9'],
+    "alnum": ['0', '9', 'A', 'Z', 'a', 'z'],
+    "upper": ['A', 'Z'],
+    "lower": ['a', 'z'],
+    "space": ['\t', '\r', ' ', ' '],
+    "blank": ['\t', '\t', ' ', ' '],
+    "punct": ['!', '/', ':', '@', '[', '`', '{', '~'],
+    "print": [' ', '~'],
+    "graph": ['!', '~'],
+    "cntrl": [0, 0x1f, 0x7f, 0x7f],
+    "xdigit": ['0', '9', 'A', 'F', 'a', 'f'],
+  }
+
+  // Parses a POSIX bracket expression, with the escapes that sed adds.
+  parse-bracket-expression_ -> MiniExpAst_:
+    positive := true
+    if has_ position_ and (at_ position_) == '^':
+      position_++
+      positive = false
+    char-class := CharClass_ positive
+
+    // Whether there is a dash that isn't the last character of the expression.
+    at-range-dash := :
+      (has_ position_ + 1) and (at_ position_) == '-' and (at_ position_ + 1) != ']'
+
+    first := true
+    while true:
+      if not has_ position_: error "unterminated ["
+      // A square bracket at the start is a literal.
+      if (at_ position_) == ']' and not first: break
+      first = false
+      if at-bracket-item_ ':':
+        name := read-bracket-item_ ':'
+        ranges := POSIX-CLASSES_.get name --if-absent=:
+          error "invalid character class name"
+          unreachable
+        for i := 0; i < ranges.size; i += 2:
+          char-class.add ranges[i] ranges[i + 1]
+        if at-range-dash.call: error "invalid range end"
+        continue
+      from := read-bracket-character_
+      to := from
+      if at-range-dash.call:
+        position_++
+        to = read-bracket-character_
+        if from > to or at-range-dash.call: error "invalid range end"
+      char-class.add from to
+    if multiline_ and not positive: char-class.add '\n' '\n'
+    get-token  // Reads the terminating square bracket.
+    expect-token OTHER
+    return char-class
+
+  // Whether we are at the start of an item like [:alpha:], [=a=] or [.a.].
+  at-bracket-item_ kind/int -> bool:
+    return (has_ position_ + 1) and (at_ position_) == '[' and (at_ position_ + 1) == kind
+
+  // Reads an item like [:alpha:], and returns the text between the delimiters.
+  read-bracket-item_ kind/int -> string:
+    start := position_ + 2
+    end := start
+    while has_ end + 1:
+      if (at_ end) == kind and (at_ end + 1) == ']':
+        position_ = end + 2
+        return source_[start..end]
+      end++
+    error "unterminated ["
+    unreachable
+
+  read-bracket-character_ -> int:
+    if not has_ position_: error "unterminated ["
+    if at-bracket-item_ ':': error "invalid range end"
+    ['=', '.'].do: | kind |
+      if at-bracket-item_ kind:
+        name := read-bracket-item_ kind
+        if name.size == 0 or name.size != (utf-8-bytes name[0]):
+          error "invalid collation character"
+        return name[0]
+    code := at_ position_
+    if code == '\\' and has_ position_ + 1:
+      if (at_ position_ + 1) == '\\':
+        position_ += 2
+        return code
+      escaped := lex-sed-character-escape_
+      if escaped: return escaped
+    // Other backslashes are literals.
+    position_ += utf-8-bytes code
+    return code
 
   // Returns a character (possibly from a parsed escape) or a negative number
   // indicating the position of a character class special \s \d or \w.
@@ -1879,6 +2044,7 @@ class MiniExpParser_:
       JS-CHARCODE-TO-TOKEN,
       VIM-CHARCODE-TO-TOKEN,
       VIM-CHARCODE-TO-TOKEN,  // Ed mode has same tokenization as vim mode.
+      VIM-CHARCODE-TO-TOKEN,  // So does sed mode.
   ]
 
   static VIM-CHARCODE-TO-TOKEN := create-vim-charcode-to-token_
@@ -1976,10 +2142,30 @@ class MiniExpParser_:
     '}': QUANT,
   }
 
+  static SED-ESCAPES ::= {
+    'b': WORD-BOUNDARY,
+    'B': NOT-WORD-BOUNDARY,
+    '<': LEFT-WORD-BOUNDARY,
+    '>': RIGHT-WORD-BOUNDARY,
+    '`': START-OF-INPUT,
+    '\'': END-OF-INPUT,
+    'w': WORD-CHARACTER,
+    'W': NOT-WORD-CHARACTER,
+    's': WHITESPACE,
+    'S': NOT-WHITESPACE,
+    '|': PIPE,
+    '(': L-PAREN,
+    ')': R-PAREN,
+    '?': QUANT,
+    '+': QUANT,
+    '{': QUANT,
+  }
+
   static ESCAPES ::= [
     JS-ESCAPES,
     VIM-ESCAPES,
     ED-ESCAPES,
+    SED-ESCAPES,
   ]
 
   static JS-CONTROL-CHARACTERS ::= {
@@ -1995,10 +2181,20 @@ class MiniExpParser_:
 
   static ED-CONTROL-CHARACTERS ::= { : }
 
+  static SED-CONTROL-CHARACTERS ::= {
+    'a': '\a',
+    'f': '\f',
+    'n': '\n',
+    'r': '\r',
+    't': '\t',
+    'v': '\v',
+  }
+
   static CONTROL-CHARACTERS ::= [
     JS-CONTROL-CHARACTERS,
     VIM-CONTROL-CHARACTERS,
     ED-CONTROL-CHARACTERS,
+    SED-CONTROL-CHARACTERS,
   ]
 
   token-from-charcode code/int -> int:
@@ -2011,6 +2207,44 @@ class MiniExpParser_:
     return (at_ position_) <= '9'
 
   get-token -> none:
+    if mode == SED-MODE_:
+      get-sed-token_
+    else:
+      get-token_
+
+  // In sed the meaning of some characters depends on where they are.
+  get-sed-token_ -> none:
+    previous := last-token_
+    at-start := previous == -1 or previous == L-PAREN or previous == PIPE
+    start := position_
+    if has_ position_:
+      code := at_ position_
+      // The '^' is only special at the start, and the '$' only at the end.
+      if (code == '^' and not at-start) or (code == '$' and not at-end-of-alternative_ position_ + 1):
+        last-token_ = OTHER
+        last-token-index_ = position_
+        position_++
+        return
+    get-token_
+    if last-token_ == QUANT and (at-start or is-assertion_ previous):
+      // There is nothing to repeat, so the quantifier is a literal.
+      quantifier-index := (at_ start) == '\\' ? start + 1 : start
+      if (at_ quantifier-index) == '{': error "invalid preceding regular expression"
+      last-token_ = OTHER
+      last-token-index_ = quantifier-index
+
+  at-end-of-alternative_ position/int -> bool:
+    if not has_ position: return true
+    if (at_ position) != '\\' or not has_ position + 1: return false
+    return (at_ position + 1) == ')' or (at_ position + 1) == '|'
+
+  static is-assertion_ token/int -> bool:
+    return token == HAT or token == DOLLAR
+        or token == START-OF-INPUT or token == END-OF-INPUT
+        or token == WORD-BOUNDARY or token == NOT-WORD-BOUNDARY
+        or token == LEFT-WORD-BOUNDARY or token == RIGHT-WORD-BOUNDARY
+
+  get-token_ -> none:
     if not has_ position_:
       last-token_ = NONE
       return
@@ -2020,7 +2254,7 @@ class MiniExpParser_:
     token := last-token_
     if token == BACKSLASH:
       lex-backslash
-      if last_token_ == QUANT:  // Can only happen in vim and ed modes.
+      if last_token_ == QUANT:  // Can only happen in vim, ed and sed modes.
         lex-quantifier
         position_++
       return
@@ -2044,6 +2278,9 @@ class MiniExpParser_:
   lex-backslash -> none:
     if not has_ (position_ + 1): error "\\ at end of pattern"
     next-code/int := at_ position_ + 1
+    if mode == SED-MODE_ and not escapes_.contains next-code:
+      lex-sed-backslash_ next-code
+      return
     if escapes_.contains next-code:
       last-token_ = escapes_[next-code]
       position_ += last-token_ == QUANT ? 1 : 2
@@ -2078,6 +2315,61 @@ class MiniExpParser_:
       last-token_ = OTHER
       last-token-index_ = position_ + 1
       position_ += 1 + (utf-8-bytes next-code)
+
+  lex-sed-backslash_ next-code/int -> none:
+    if '1' <= next-code <= '9':
+      // Back-references only have one digit.
+      if not completed-captures_.contains next-code - '0': error "invalid back reference"
+      last-back-reference-index_ = string.from-rune next-code
+      last-token_ = BACK-REFERENCE
+      position_ += 2
+      return
+    last-token_ = OTHER
+    escaped := lex-sed-character-escape_
+    if escaped:
+      last-token-index_ = compiler_.add-to-constant-pool escaped
+    else:
+      last-token-index_ = position_ + 1
+      position_ += 1 + (utf-8-bytes next-code)
+
+  // Reads a backslash escape that stands for a single character.
+  // Returns null, and doesn't advance, if it isn't one.
+  lex-sed-character-escape_ -> int?:
+    next-code/int := at_ position_ + 1
+    if control-characters_.contains next-code:
+      position_ += 2
+      return control-characters_[next-code]
+    if next-code == 'c':
+      if not has_ position_ + 2: error "\\c at end of pattern"
+      control := at_ position_ + 2
+      if control >= 0x80: error "invalid \\c escape"
+      if 'a' <= control <= 'z': control -= 'a' - 'A'
+      position_ += 3
+      return control ^ 0x40
+    base := 0
+    max-digits := 3
+    if next-code == 'd': base = 10
+    else if next-code == 'o': base = 8
+    else if next-code == 'x':
+      base = 16
+      max-digits = 2
+    else: return null
+    total := 0
+    digits := 0
+    while digits < max-digits and has_ position_ + 2 + digits:
+      digit := digit-value_ (at_ position_ + 2 + digits)
+      if digit >= base: break
+      total = total * base + digit
+      digits++
+    if digits == 0: return null
+    position_ += 2 + digits
+    return total & 0xff
+
+  static digit-value_ code/int -> int:
+    if '0' <= code <= '9': return code - '0'
+    if 'a' <= code <= 'f': return code - 'a' + 10
+    if 'A' <= code <= 'F': return code - 'A' + 10
+    return 99
 
   lex-hex chars/int -> int:
     if not has_ position_ + chars - 1: return -1
@@ -2138,7 +2430,7 @@ class MiniExpParser_:
       return
 
   at-close-curly_ -> bool:
-    if mode == VIM-MODE_ or mode == ED-MODE_:
+    if mode != JS-MODE_:
       // Look for \} to terminate, not just }.
       result := has_ (position_ + 1)
           and (at_ (position_ + 1)) == '}'
@@ -2152,7 +2444,9 @@ class MiniExpParser_:
     if quantifier-code == '{':
       parsed-repeats := false
       saved-position := position_
-      if on-digit (position_ + 1):
+      // In sed the minimum can be omitted.
+      no-minimum := mode == SED-MODE_ and (has_ position_ + 1) and (at_ position_ + 1) == ','
+      if no-minimum or (on-digit (position_ + 1)):
         position_++
         // We parse the repeats in the lexer.  Forms allowed are {n}, {n,}
         // and {n,m}.
@@ -2174,6 +2468,8 @@ class MiniExpParser_:
       if parsed-repeats:
         if maximum-repeats_ != null and minimum-repeats_ > maximum-repeats_:
           error "numbers out of order in {} quantifier"
+      else if mode == SED-MODE_:
+        error "invalid content of \\{\\}"
       else:
         // If parsing of the repeats fails then we follow JS in interpreting
         // the left brace as a literal.  TODO: vim and ed report an error here.
@@ -2189,8 +2485,8 @@ class MiniExpParser_:
     else:
       minimum-repeats_ = 0
       maximum-repeats_ = 1
-    // Only JS has the non-greedy modifier.  In vim and ed mode an unescaped '?'
-    // is a literal, also after a quantifier.
+    // Only JS has the non-greedy modifier.  In the other modes an unescaped
+    // '?' is a literal, also after a quantifier.
     if mode == JS-MODE_ and (has_ position_ + 1) and (at_ position_ + 1) == '?':
       position_++
       last-was-greedy_ = false
@@ -2202,8 +2498,11 @@ class MiniExpInterpreter_:
   constant-pool_ /ByteArray ::= ?
   registers_/List/*<int>*/ ::= ?
   trace_/bool
+  // Whether to look for the longest match, instead of the first one.
+  longest_/bool
 
-  constructor .byte-codes_ .constant-pool_ .registers_ .trace_:
+  constructor .byte-codes_ .constant-pool_ .registers_ .trace_ --longest/bool=false:
+    longest_ = longest
 
   stack/List/*<int>*/ := []
   stack-pointer/int := -1
@@ -2211,6 +2510,7 @@ class MiniExpInterpreter_:
   interpret subject/string start-position/int program-counter/int -> bool:
     registers_[STRING-LENGTH_] = subject.size
     registers_[CURRENT-POSITION_] = start-position
+    longest-registers/List? := null
 
     while true:
       byte-code := byte-codes_[program-counter]
@@ -2353,8 +2653,10 @@ class MiniExpInterpreter_:
         stack-pointer = registers_[STACK-POINTER_]
       else if byte-code == BC-BACKTRACK-ON-BACK-REFERENCE_:
         register-index/int := byte-codes_[program-counter++]
-        case-sensitive := byte-codes_[program-counter++] != 0
-        if not check-back-reference subject case-sensitive register-index:
+        flags/int := byte-codes_[program-counter++]
+        case-sensitive := flags & 1 != 0
+        unset-fails := flags & 2 != 0
+        if not check-back-reference subject case-sensitive register-index --unset-fails=unset-fails:
           // Backtrack.
           registers_[CURRENT-POSITION_] = stack[stack-pointer--]
           program-counter = stack[stack-pointer--]
@@ -2362,16 +2664,24 @@ class MiniExpInterpreter_:
         registers_[CURRENT-POSITION_] = stack[stack-pointer--]
         program-counter = stack[stack-pointer--]
       else if byte-code == BC-FAIL_:
-        return false
-      else if byte-code == BC-SUCCEED_:
+        if not longest-registers: return false
+        registers_.replace 0 longest-registers
         return true
+      else if byte-code == BC-SUCCEED_:
+        position/int := registers_[CURRENT-POSITION_]
+        if not longest_ or position == subject.size: return true
+        if not longest-registers or position > longest-registers[CURRENT-POSITION_]:
+          longest-registers = registers_.copy
+        // Backtrack to look for a longer match.
+        registers_[CURRENT-POSITION_] = stack[stack-pointer--]
+        program-counter = stack[stack-pointer--]
       else:
         assert: false
 
-  check-back-reference subject/string case-sensitive/bool register-index/int -> bool:
+  check-back-reference subject/string case-sensitive/bool register-index/int --unset-fails/bool -> bool:
     start/int := registers_[register-index]
     end/int := registers_[register-index + 1]
-    if end == NO-POSITION_: return true
+    if end == NO-POSITION_: return not unset-fails
     position/int := registers_[CURRENT-POSITION_]
     // Compares characters, not bytes, since the upper and the lower case variant
     // of a character can have UTF-8 encodings of different lengths.
