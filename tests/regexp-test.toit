@@ -27,6 +27,7 @@ main:
   vim --ed-mode: RegExp.ed it
   sed
   sed-errors
+  replace
 
 foo-bar -> none:
   re := RegExp "foo.*bar"
@@ -602,6 +603,37 @@ sed-errors -> none:
     "a\\",
   ].do: | pattern/string |
     expect-throws-format-exception_: RegExp.sed pattern
+
+replace -> none:
+  js := RegExp "a*"
+  sed := RegExp.sed "a*"
+  // After replacing "aa", only JavaScript also replaces the empty string before
+  // the 'c'.
+  expect-equals "-b--c-" (js.replace "baac" --all: "-")
+  expect-equals "-b-c-" (sed.replace "baac" --all: "-")
+  expect-equals "-baac" (js.replace "baac": "-")
+  expect-equals "-baac" (sed.replace "baac": "-")
+  expect-equals "-é-€-" (sed.replace "éa€" --all: "-")
+  expect-equals "-é-€-" (sed.replace "éaa€a" --all: "-")
+  expect-equals "-" (sed.replace "" --all: "-")
+  expect-structural-equals [[0, ""], [1, "aa"], [4, ""]]
+      all-matches_ sed "baac"
+
+  // Adjacent matches that are not empty are all replaced.
+  expect-equals "--b-" ((RegExp.sed "a").replace "aaba" --all: "-")
+
+  swap := RegExp "(\\w+) (\\w+)"
+  expect-equals "b a, d c!"
+      swap.replace "a b, c d!" --all: | match | "$match[2] $match[1]"
+  expect-equals "b a, c d!"
+      swap.replace "a b, c d!": | match | "$match[2] $match[1]"
+
+  // The replacement is not searched for more matches.
+  expect-equals "aaaa" ((RegExp "a").replace "aa" --all: "aa")
+
+  // No match.
+  expect-equals "foo" ((RegExp "x").replace "foo" --all: unreachable)
+  expect-equals "foo" ((RegExp "x").replace "foo": unreachable)
 
 expect-throws-format-exception_ [block] -> none:
   exception := catch: block.call

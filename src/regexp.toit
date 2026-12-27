@@ -1444,6 +1444,7 @@ interface RegExp:
   has-matching a/string -> bool
   string-matching a/string -> string?
   all-matches subject/string start/int [block] -> bool
+  replace subject/string --all/bool=false [block] -> string
   number-of-captures -> int
   trace -> none
 
@@ -1512,9 +1513,13 @@ class MiniExp_ implements RegExp:
   /**
   Calls the block once for each match with the match as argument.
   Returns true iff there was at least one match.
+
+  In sed mode an empty match directly after another match is skipped, like sed
+    does.  In the other modes it is included, like in JavaScript.
   */
   all-matches subject/string start/int=0 [block] -> bool:
     at-least-once := false
+    previous-end := -1
     position := start
     if not 0 <= position <= subject.size: throw "OUT_OF_RANGE"
     while position <= subject.size:
@@ -1526,9 +1531,35 @@ class MiniExp_ implements RegExp:
         // Step over the next character, so that we don't find the same empty
         // match again.
         position += position < subject.size ? (utf-8-bytes subject[position]) : 1
+        if longest_ and current.index == previous-end: continue
+      previous-end = current.end-index
       block.call current
       at-least-once = true
     return at-least-once
+
+  /**
+  Returns a copy of the $subject where the first match is replaced with the
+    result of calling the $block with the match as argument.  The block must
+    return a string.
+  If $all is true, replaces every match that $all-matches finds.
+  Returns the $subject, and doesn't call the block, if there is no match.
+  */
+  replace subject/string --all/bool=false [block] -> string:
+    // Joining the parts at the end avoids quadratic copying.
+    parts := []
+    position := 0
+    add := : | match/Match |
+      parts.add subject[position..match.index]
+      parts.add (block.call match)
+      position = match.end-index
+    if all:
+      all-matches subject add
+    else:
+      match := first-matching subject
+      if match: add.call match
+    if parts.is-empty: return subject
+    parts.add subject[position..]
+    return parts.join ""
 
   number-of-captures -> int:
     return (initial-register-values_.size - 2 - first-capture-register_) >> 1
