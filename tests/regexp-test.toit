@@ -28,6 +28,7 @@ main:
   sed
   sed-errors
   replace
+  required-substring
 
 foo-bar -> none:
   re := RegExp "foo.*bar"
@@ -638,3 +639,74 @@ replace -> none:
 expect-throws-format-exception_ [block] -> none:
   exception := catch: block.call
   expect exception is regexp.FormatException
+
+required-substring -> none:
+  sed := {
+    "foo": "foo",
+    "": null,
+    ".*": null,
+    "foo.*barbaz": "barbaz",
+    "foobar.*baz": "foobar",
+    "^foo\$": "foo",
+    "\\bfoo\\b": "foo",
+    "a*foo": "foo",
+    "fo*bar": "bar",
+    "fo\\{2\\}b": "foob",
+    "xo\\{2,\\}b": "xoo",
+    "x\\(ab\\)\\{2,3\\}y": "xabab",
+    "x\\(ab*cd\\)\\{2\\}y": "cda",
+    "\\(.ab\\)\\{2\\}": "ab",
+    "\\(b.*a\\)\\{2\\}": "ab",
+    "fo\\{0\\}b": "f",
+    "x\\(foo\\)y\\1": "xfooy",
+    "foo\\|bar": null,
+    "xfoo\\|xbar": "x",
+    "\\(foo\\|boo\\)k": "ook",
+    "\\(foo\\|foo\\)k": "fook",
+    "\\(.abcd.\\|.zbcz.\\)": "bc",
+    "\\(foo\\|\\)k": "k",
+    "a[.]b": "a.b",
+    "a\\.b": "a.b",
+    "a[xy]bcd": "bcd",
+    "[^a]": null,
+    "a\\nb": "a\nb",
+    "smør\\|xør": "ør",
+    "é\\|è": null,  // They have the first byte in common.
+  }
+  sed.do: | pattern/string expected/string? |
+    re := RegExp.sed pattern
+    expect-null re.required-substring
+    expect-equals expected re.find-required-substring
+    expect-equals expected re.required-substring
+
+  js := {
+    "foo(?=bar)": "foo",
+    "(?!foo)bar": "bar",
+    "fo+?b": "fo",
+    "(?:ab){1000}": "ab" * 50,
+    "a\\x62c": "abc",
+  }
+  js.do: | pattern/string expected/string |
+    expect-equals expected (RegExp pattern).find-required-substring
+
+  // ASCII letters are in lower case if the case is ignored.
+  ignore-case := {
+    "Foo12-BAR": "foo12-bar",
+    "\\(FOO\\|boo\\)K": "ook",
+    "[F]oo": "foo",
+    "[@\\[`{]Zz": "zz",
+    "@\\[^": "@[^",
+    "smørREBRØD": "rrebr",
+    "É": null,
+    "日本X": "日本x",
+  }
+  ignore-case.do: | pattern/string expected/string? |
+    expect-equals expected (RegExp.sed pattern --case-sensitive=false).find-required-substring
+  expect-equals "Foo" (RegExp.sed "Foo").find-required-substring
+
+  // ASCII letters are never equivalent to non-ASCII characters, like the Kelvin
+  // sign and the long s.
+  [0x212a, 0x17f, 0x130, 0x131].do: | rune |
+    expect-not ((RegExp.sed "[a-z]" --case-sensitive=false).has-matching (string.from-runes [rune]))
+    expect-not ((RegExp.sed "k\\|s\\|i" --case-sensitive=false).has-matching (string.from-runes [rune]))
+  expect-equals "ab" (RegExp.vim "x*ab\\+").find-required-substring

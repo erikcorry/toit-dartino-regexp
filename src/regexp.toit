@@ -530,6 +530,99 @@ class MiniExpAnalysis_:
     anchored = body-analysis.anchored
     registers-to-save = combine-registers body-analysis.registers-to-save [start, end]
 
+/**
+What we know about the text that is matched by an AST subtree.
+
+Only used by $RegExp.find-required-substring, so it is tree-shaken away in
+  programs that don't call that.
+
+All the texts are lists of runes, and they can be empty.
+*/
+class MiniExpRequired_:
+  // The only text that can match, or null if there can be others.
+  exact/List? ::= ?
+  // All matches start with this.
+  prefix/List ::= ?
+  // All matches end with this.
+  suffix/List ::= ?
+  // The longest text that we know is in all matches.
+  longest/List ::= ?
+
+  // Limits how far quantifiers like in 'a{1000}' are expanded.
+  static MAX-EXPANSION_ ::= 100
+
+  constructor.unknown:
+    exact = null
+    prefix = []
+    suffix = []
+    longest = []
+
+  constructor.exact runes/List:
+    exact = runes
+    prefix = runes
+    suffix = runes
+    longest = runes
+
+  constructor.rune rune/int compiler/MiniExpCompiler_:
+    if not compiler.case-sensitive:
+      equivalence := case.reg-exp-equivalence-class rune
+      if equivalence and equivalence.size > 1:
+        // ASCII letters are only equivalent to other ASCII letters, so they are
+        // represented by the lower case letter.
+        if rune >= 0x80: return MiniExpRequired_.unknown
+        if 'A' <= rune <= 'Z': rune += 'a' - 'A'
+    return MiniExpRequired_.exact [rune]
+
+  constructor.andd left/MiniExpRequired_ right/MiniExpRequired_:
+    exact = left.exact and right.exact ? left.exact + right.exact : null
+    prefix = left.exact ? left.exact + right.prefix : left.prefix
+    suffix = right.exact ? left.suffix + right.exact : right.suffix
+    longest = longest_ (longest_ left.longest right.longest) (left.suffix + right.prefix)
+
+  constructor.orr left/MiniExpRequired_ right/MiniExpRequired_:
+    exact = left.exact and left.exact == right.exact ? left.exact : null
+    prefix-size := 0
+    limit := min left.prefix.size right.prefix.size
+    while prefix-size < limit and left.prefix[prefix-size] == right.prefix[prefix-size]:
+      prefix-size++
+    prefix = left.prefix[..prefix-size]
+    suffix-size := 0
+    limit = min left.suffix.size right.suffix.size
+    while suffix-size < limit and left.suffix[left.suffix.size - 1 - suffix-size] == right.suffix[right.suffix.size - 1 - suffix-size]:
+      suffix-size++
+    suffix = left.suffix[left.suffix.size - suffix-size..]
+    longest = longest-common_ left.longest right.longest
+
+  constructor.quantifier body/MiniExpRequired_ minimum/int maximum/int?:
+    if minimum == 0: return MiniExpRequired_.unknown
+    if minimum == 1 and maximum == 1: return body
+    if body.exact:
+      count := body.exact.is-empty ? 1 : (min minimum (max 1 (MAX-EXPANSION_ / body.exact.size)))
+      runes := []
+      count.repeat: runes += body.exact
+      if count == minimum and minimum == maximum: return MiniExpRequired_.exact runes
+      return MiniExpRequired_.private_ runes runes runes
+    longest := minimum == 1
+        ? body.longest
+        : longest_ body.longest (body.suffix + body.prefix)
+    return MiniExpRequired_.private_ body.prefix body.suffix longest
+
+  constructor.private_ .prefix .suffix .longest:
+    exact = null
+
+  static longest_ a/List b/List -> List:
+    return a.size >= b.size ? a : b
+
+  static longest-common_ a/List b/List -> List:
+    best := []
+    // The size of the common text that ends just before each position in b.
+    sizes := List b.size + 1 --initial=0
+    a.size.repeat: | i |
+      for j := b.size; j > 0; j--:
+        sizes[j] = a[i] == b[j - 1] ? sizes[j - 1] + 1 : 0
+        if sizes[j] > best.size: best = b[j - sizes[j]..j]
+    return best
+
 abstract class MiniExpAst_:
   // When generating code for an AST, note that:
   // * The previous code may fall through to this AST, but it might also
@@ -550,11 +643,18 @@ abstract class MiniExpAst_:
 
   abstract case-expand compiler/MiniExpCompiler_ -> MiniExpAst_
 
+  // Must be called before the other methods.
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.unknown
+
 class Disjunction_ extends MiniExpAst_:
   left_/MiniExpAst_ ::= ?
   right_/MiniExpAst_ ::= ?
 
   constructor .left_ .right_:
+
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.orr (left_.required compiler) (right_.required compiler)
 
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     try-right := MiniExpLabel_
@@ -575,6 +675,9 @@ class Disjunction_ extends MiniExpAst_:
     return Disjunction_ l r
 
 class EmptyAlternative_ extends MiniExpAst_:
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.exact []
+
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     compiler.goto on-success
 
@@ -589,6 +692,9 @@ class Alternative_ extends MiniExpAst_:
   right_/MiniExpAst_ ::= ?
 
   constructor .left_ .right_:
+
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.andd (left_.required compiler) (right_.required compiler)
 
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     compiler.generate left_ right_.label
@@ -606,6 +712,10 @@ class Alternative_ extends MiniExpAst_:
     return Alternative_ l r
 
 abstract class Assertion extends MiniExpAst_:
+  // The text that a lookahead looks at is not part of the match.
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.exact []
+
   analyze compiler/MiniExpCompiler_ -> MiniExpAnalysis_:
     return MiniExpAnalysis_.empty
 
@@ -823,6 +933,9 @@ class Quantifier_ extends MiniExpAst_:
     save-position-register_ = save-position-register
     body-length_ = body-length
 
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.quantifier (body_.required compiler) (min_ or 0) max_
+
   // We fall through to the top of this, when it is time to match the body of
   // the quantifier.  If the body matches successfully, we should go to
   // on_body_success, otherwise clean up and backtrack.
@@ -1038,6 +1151,9 @@ class Atom_ extends MiniExpAst_:
 
   constructor .constant-index_:
 
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return MiniExpRequired_.rune (compiler.constant-pool-entry constant-index_) compiler
+
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     code-unit/int := compiler.constant-pool-byte constant-index_
     compiler.backtrack-if-equal CURRENT-POSITION_ STRING-LENGTH_
@@ -1099,6 +1215,12 @@ class CharClass_ extends MiniExpAst_:
   constructor .positive_:
 
   constructor.private_ .ranges_ .positive_:
+
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    // A class like '[.]' is a way to write a literal character.
+    if positive_ and ranges_.size == 1 and ranges_[0].from == ranges_[0].to:
+      return MiniExpRequired_.rune ranges_[0].from compiler
+    return MiniExpRequired_.unknown
 
   // Here and elsewhere, "to" is inclusive.
   add from/int to/int -> none:
@@ -1326,6 +1448,9 @@ class Capture_ extends MiniExpAst_:
       start-register_ = compiler.allocate-capture-registers
       end-register_ = start-register_ - 1
 
+  required compiler/MiniExpCompiler_ -> MiniExpRequired_:
+    return body_.required compiler
+
   generate compiler/MiniExpCompiler_ on-success/MiniExpLabel_ -> none:
     undo-start := MiniExpLabel_
     write-end := MiniExpLabel_
@@ -1448,6 +1573,33 @@ interface RegExp:
   number-of-captures -> int
   trace -> none
 
+  /**
+  The result of the last call to $find-required-substring, or null if it has not
+    been called.
+  */
+  required-substring -> string?
+
+  /**
+  Finds a string that is a part of every match, stores it in $required-substring,
+    and returns it.  Returns null if there is no such string.
+
+  If the string is not in the subject, then there is no match.  This can be used
+    to search big texts faster, since looking for a fixed string is much faster
+    than running the regular expression.  The matching methods don't use it.
+
+  If the regular expression is not $case-sensitive, then the ASCII letters in the
+    string are lower case, and the caller must ignore the case of ASCII letters
+    when looking for it.  For example, use $string.to-ascii-lower on the subject.
+    The string has no other characters that have case.
+
+  Normally finds the longest such string, but for example back references are not
+    taken into account.
+
+  This parses the regular expression again, so it is not done automatically.
+    Programs that don't call this method don't contain the code for it.
+  */
+  find-required-substring -> string?
+
   constructor pattern/string --multiline/bool=true --case-sensitive/bool=true:
     return MiniExp_ pattern multiline case-sensitive --mode=JS-MODE_
 
@@ -1483,18 +1635,29 @@ class MiniExp_ implements RegExp:
   pattern /string ::= ?
   multiline /bool ::= ?
   case-sensitive /bool ::= ?
-  longest_ /bool ::= ?
+  mode_ /int ::= ?
+  required-substring /string? := null
   trace_ /bool := false
 
   trace -> none:
     trace_ = true
 
   constructor .pattern .multiline .case-sensitive --mode/int:
-    longest_ = mode == SED-MODE_
+    mode_ = mode
     compiler := MiniExpCompiler_ pattern case-sensitive
     parser := MiniExpParser_ compiler pattern multiline --mode=mode
     ast/MiniExpAst_ := parser.parse
     generate-code_ compiler ast pattern
+
+  // Whether to find the longest match, and not the first one.
+  longest_ -> bool: return mode_ == SED-MODE_
+
+  find-required-substring -> string?:
+    compiler := MiniExpCompiler_ pattern case-sensitive
+    parser := MiniExpParser_ compiler pattern multiline --mode=mode_
+    runes := (parser.parse.required compiler).longest
+    required-substring = runes.is-empty ? null : (string.from-runes runes)
+    return required-substring
 
   match-as-prefix a/string a1/int=0 -> Match?:
     return match_ a a1 sticky-entry-point_
@@ -1503,7 +1666,10 @@ class MiniExp_ implements RegExp:
     return match_ a 0 0
 
   has-matching a/string -> bool:
-    return (match_ a 0 0) != null
+    // Any match will do, so there is no need to look for the longest one.
+    registers/List/*<int>*/ := initial-register-values_.copy
+    interpreter := MiniExpInterpreter_ byte-codes_ constant-pool_ registers trace_
+    return interpreter.interpret a 0 0
 
   string-matching a/string -> string?:
     m/Match? := match_ a 0 0
